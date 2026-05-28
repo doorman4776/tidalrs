@@ -1,8 +1,12 @@
-//! Authentication example demonstrating the OAuth2 device flow.
+//! Authentication example demonstrating the PKCE (Proof Key for Code Exchange) flow.
+//!
+//! Since late 2025, Tidal's old device/PIN OAuth flow only grants AAC 320kbps
+//! quality regardless of subscription. PKCE-flow tokens still grant FLAC and
+//! Hi-Res quality.
 //!
 //! This example shows how to:
-//! - Start the device authorization flow
-//! - Complete authentication
+//! - Start the PKCE authentication flow
+//! - Complete authentication by pasting the redirect URL
 //! - Save and restore authentication tokens
 
 use std::io::{self, Write};
@@ -13,35 +17,40 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Initialize logging
     env_logger::init();
 
-    // Create a client (you'll need to provide your actual client ID and secret)
+    // Create a client with your PKCE client ID and secret.
+    // The client_secret is needed for token refresh operations.
     let client_id = "your_client_id";
     let client_secret = "your_client_secret";
 
-    let client = TidalClient::new(client_id.to_string()).with_authz_refresh_callback(|new_authz| {
-        println!("Tokens refreshed for user: {}", new_authz.user_id);
-        // In a real application, you would save these tokens to persistent storage
-        // For example: save_to_file(&new_authz);
-    });
+    let client = TidalClient::new(client_id.to_string())
+        .with_client_secret(client_secret.to_string())
+        .with_authz_refresh_callback(|new_authz| {
+            println!("Tokens refreshed for user: {}", new_authz.user_id);
+            // In a real application, you would save these tokens to persistent storage
+        });
 
-    // Start device authorization
-    println!("Starting device authorization...");
-    let device_auth = client.device_authorization().await?;
+    // Start PKCE authorization
+    println!("Starting PKCE authorization...");
+    let login_url = client.pkce_login_url();
 
     println!("\nPlease complete the following steps:");
-    println!("1. Visit: {}", device_auth.url);
-    println!("2. Enter this code: {}", device_auth.user_code);
-    println!("3. Press Enter here after completing authorization...");
+    println!("1. Open this URL in your browser:");
+    println!("   {}", login_url);
+    println!("2. Sign in with your Tidal account");
+    println!("3. After sign-in, you'll be redirected to a page (may show as blank/error)");
+    println!("4. Copy the FULL URL from your browser's address bar");
+    println!("5. Paste it below and press Enter:");
 
-    // Wait for user input
+    // Wait for user to paste the redirect URL
+    print!("\nRedirect URL: ");
     io::stdout().flush()?;
-    let mut input = String::new();
-    io::stdin().read_line(&mut input)?;
+    let mut redirect_url = String::new();
+    io::stdin().read_line(&mut redirect_url)?;
+    let redirect_url = redirect_url.trim();
 
     // Complete authorization
-    println!("Completing authorization...");
-    let authz_token = client
-        .authorize(&device_auth.device_code, client_secret)
-        .await?;
+    println!("\nExchanging code for tokens...");
+    let authz_token = client.pkce_authorize(redirect_url).await?;
 
     println!("\nAuthentication successful!");
     println!(

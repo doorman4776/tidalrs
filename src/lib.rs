@@ -14,16 +14,23 @@ pub use track::*;
 
 use arc_swap::ArcSwapOption;
 use async_recursion::async_recursion;
+use base64::Engine;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use rand::RngCore;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use sha2::{Digest, Sha256};
 use std::fmt::Display;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use strum_macros::{AsRefStr, EnumString};
 use tokio::sync::{Semaphore, SemaphorePermit};
 use tokio::time::sleep;
+use url::Url;
 
 pub(crate) static TIDAL_AUTH_API_BASE_URL: &str = "https://auth.tidal.com/v1";
 pub(crate) static TIDAL_API_BASE_URL: &str = "https://api.tidal.com/v1";
+pub(crate) static TIDAL_PKCE_AUTH_URL: &str = "https://login.tidal.com/authorize";
+pub(crate) static TIDAL_PKCE_REDIRECT_URI: &str = "https://tidal.com/android/login/auth";
 const INITIAL_BACKOFF_MILLIS: u64 = 100;
 const DEFAULT_MAX_BACKOFF_MILLIS: u64 = 5_000;
 
@@ -308,6 +315,7 @@ pub type AuthzCallback = Arc<dyn Fn(Authz) + Send + Sync>;
 pub struct TidalClient {
     pub client: reqwest::Client,
     client_id: String,
+    client_secret: Option<String>,
     authz: ArcSwapOption<Authz>,
     authz_update_semaphore: Semaphore,
     country_code: Option<String>,
@@ -316,6 +324,8 @@ pub struct TidalClient {
     on_authz_refresh_callback: Option<AuthzCallback>,
     backoff: Mutex<Option<u64>>,
     max_backoff_millis: Option<u64>,
+    pkce_code_verifier: Mutex<Option<String>>,
+    pkce_client_unique_key: Mutex<Option<String>>,
 }
 
 /// Authorization tokens and user information for API access.
@@ -387,6 +397,7 @@ impl TidalClient {
         Self {
             client: reqwest::Client::new(),
             client_id,
+            client_secret: None,
             authz: ArcSwapOption::from(None),
             authz_update_semaphore: Semaphore::new(1),
             country_code: None,
@@ -395,6 +406,8 @@ impl TidalClient {
             on_authz_refresh_callback: None,
             backoff: Mutex::new(None),
             max_backoff_millis: None,
+            pkce_code_verifier: Mutex::new(None),
+            pkce_client_unique_key: Mutex::new(None),
         }
     }
 
@@ -422,6 +435,18 @@ impl TidalClient {
     /// ```
     pub fn with_client(mut self, client: reqwest::Client) -> Self {
         self.client = client;
+        self
+    }
+
+    /// Set the client secret using the builder pattern.
+    ///
+    /// The client secret is required for PKCE token refresh operations.
+    ///
+    /// # Arguments
+    ///
+    /// * `client_secret` - Your Tidal API client secret
+    pub fn with_client_secret(mut self, client_secret: String) -> Self {
+        self.client_secret = Some(client_secret);
         self
     }
 
@@ -735,12 +760,16 @@ impl TidalClient {
 
                 let authz = self.get_authz().ok_or(Error::NoAuthzToken)?;
 
-                let params = serde_json::json!({
+                let mut params = serde_json::json!({
                     "client_id": &self.client_id,
                     "refresh_token": authz.refresh_token,
                     "grant_type": "refresh_token",
                     "scope": "r_usr w_usr",
                 });
+
+                if let Some(ref secret) = self.client_secret {
+                    params["client_secret"] = serde_json::Value::String(secret.clone());
+                }
 
                 let resp: AuthzToken = self
                     .do_request(reqwest::Method::POST, &url, Some(params), None)
@@ -1097,6 +1126,210 @@ impl TidalClient {
         };
 
         self.authz.store(Some(Arc::new(authz)));
+
+        Ok(resp)
+    }
+
+    /// Generate a PKCE login URL for browser-based authentication.
+    ///
+    /// This initiates the PKCE (Proof Key for Code Exchange) authentication flow,
+    /// which is required for accessing lossless (FLAC) and Hi-Res audio quality.
+    /// The old device/PIN flow only grants AAC 320kbps quality since late 2025.
+    ///
+    /// # Flow
+    ///
+    /// 1. Call this method to get the login URL
+    /// 2. Open the URL in a browser and sign in with your Tidal account
+    /// 3. After sign-in, Tidal redirects to a `https://tidal.com/android/login/auth?code=...` URL
+    /// 4. Copy that full redirect URL and pass it to `pkce_authorize()`
+    ///
+    /// # Returns
+    ///
+    /// The URL the user should open in their browser to authenticate.
+    ///
+    /// # Example
+    ///
+    /// ```no_run
+    /// use tidalrs::TidalClient;
+    ///
+    /// # async fn example() -> Result<(), Box<dyn std::error::Error>> {
+    /// let client = TidalClient::new("your_pkce_client_id".to_string());
+    /// let login_url = client.pkce_login_url();
+    /// println!("Open this URL in your browser: {}", login_url);
+    /// // After login, pass the redirect URL to pkce_authorize()
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn pkce_login_url(&self) -> String {
+        // Generate code_verifier: 32 random bytes, base64url-encoded without padding
+        let mut random_bytes = [0u8; 32];
+        rand::thread_rng().fill_bytes(&mut random_bytes);
+        let code_verifier = URL_SAFE_NO_PAD.encode(random_bytes);
+
+        // Generate code_challenge: SHA-256 of code_verifier, base64url-encoded without padding
+        let mut hasher = Sha256::new();
+        hasher.update(code_verifier.as_bytes());
+        let code_challenge = URL_SAFE_NO_PAD.encode(hasher.finalize());
+
+        // Generate client_unique_key: random 64-bit hex
+        let mut key_bytes = [0u8; 8];
+        rand::thread_rng().fill_bytes(&mut key_bytes);
+        let client_unique_key = key_bytes
+            .iter()
+            .map(|b| format!("{:02x}", b))
+            .collect::<String>();
+
+        // Store verifier and key for later use in pkce_authorize
+        {
+            let mut verifier = self.pkce_code_verifier.lock().unwrap();
+            *verifier = Some(code_verifier.clone());
+        }
+        {
+            let mut key = self.pkce_client_unique_key.lock().unwrap();
+            *key = Some(client_unique_key.clone());
+        }
+
+        // Build the authorization URL
+        let params = [
+            ("response_type", "code"),
+            ("redirect_uri", TIDAL_PKCE_REDIRECT_URI),
+            ("client_id", self.client_id.as_str()),
+            ("lang", "EN"),
+            ("appMode", "android"),
+            ("client_unique_key", client_unique_key.as_str()),
+            ("code_challenge", code_challenge.as_str()),
+            ("code_challenge_method", "S256"),
+            ("restrict_signup", "true"),
+        ];
+
+        let query = url::form_urlencoded::Serializer::new(String::new())
+            .extend_pairs(params.iter())
+            .finish();
+
+        format!("{}?{}", TIDAL_PKCE_AUTH_URL, query)
+    }
+
+    /// Complete the PKCE authentication flow by exchanging the redirect URL for tokens.
+    ///
+    /// After the user authenticates in the browser, Tidal redirects to a URL containing
+    /// an authorization code. Pass that full redirect URL to this method to complete
+    /// the authentication.
+    ///
+    /// # Arguments
+    ///
+    /// * `redirect_url` - The full URL from the browser's address bar after Tidal login
+    ///
+    /// # Returns
+    ///
+    /// An `AuthzToken` containing all user and token information.
+    ///
+    /// # Example
+    ///
+    /// ```no_run
+    /// use tidalrs::TidalClient;
+    ///
+    /// # async fn example() -> Result<(), Box<dyn std::error::Error>> {
+    /// let client = TidalClient::new("your_pkce_client_id".to_string())
+    ///     .with_client_secret("your_pkce_client_secret".to_string());
+    ///
+    /// let login_url = client.pkce_login_url();
+    /// println!("Open this URL: {}", login_url);
+    ///
+    /// // User pastes the redirect URL after login
+    /// let redirect_url = "https://tidal.com/android/login/auth?code=...";
+    /// let authz_token = client.pkce_authorize(redirect_url).await?;
+    /// println!("Authenticated as: {}", authz_token.user.username);
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn pkce_authorize(&self, redirect_url: &str) -> Result<AuthzToken, Error> {
+        // Extract the code from the redirect URL
+        let parsed_url = Url::parse(redirect_url).map_err(|e| {
+            Error::TidalApiError(TidalApiError {
+                status: 0,
+                sub_status: 0,
+                user_message: format!("Invalid redirect URL: {}", e),
+            })
+        })?;
+
+        let code = parsed_url
+            .query_pairs()
+            .find(|(key, _)| key == "code")
+            .map(|(_, value)| value.to_string())
+            .ok_or_else(|| {
+                Error::TidalApiError(TidalApiError {
+                    status: 0,
+                    sub_status: 0,
+                    user_message: "No 'code' parameter found in redirect URL".to_string(),
+                })
+            })?;
+
+        // Retrieve stored PKCE values
+        let code_verifier = {
+            let guard = self.pkce_code_verifier.lock().unwrap();
+            guard.clone().ok_or_else(|| {
+                Error::TidalApiError(TidalApiError {
+                    status: 0,
+                    sub_status: 0,
+                    user_message: "No PKCE code verifier available. Call pkce_login_url() first."
+                        .to_string(),
+                })
+            })?
+        };
+
+        let client_unique_key = {
+            let guard = self.pkce_client_unique_key.lock().unwrap();
+            guard.clone().ok_or_else(|| {
+                Error::TidalApiError(TidalApiError {
+                    status: 0,
+                    sub_status: 0,
+                    user_message:
+                        "No PKCE client unique key available. Call pkce_login_url() first."
+                            .to_string(),
+                })
+            })?
+        };
+
+        let url = format!("{TIDAL_AUTH_API_BASE_URL}/oauth2/token");
+
+        let params = serde_json::json!({
+            "code": code,
+            "client_id": &self.client_id,
+            "grant_type": "authorization_code",
+            "redirect_uri": TIDAL_PKCE_REDIRECT_URI,
+            "scope": "r_usr+w_usr+w_sub",
+            "code_verifier": code_verifier,
+            "client_unique_key": client_unique_key,
+        });
+
+        let resp: AuthzToken = self
+            .do_request(reqwest::Method::POST, &url, Some(params), None)
+            .await?;
+
+        let authz = Authz {
+            access_token: resp.access_token.clone(),
+            refresh_token: resp
+                .refresh_token
+                .clone()
+                .expect("No refresh token received from Tidal after PKCE authorization"),
+            user_id: resp.user.user_id,
+            country_code: match &self.country_code {
+                Some(country_code) => Some(country_code.clone()),
+                None => Some(resp.user.country_code.clone()),
+            },
+        };
+
+        self.authz.store(Some(Arc::new(authz)));
+
+        // Clear PKCE state
+        {
+            let mut verifier = self.pkce_code_verifier.lock().unwrap();
+            *verifier = None;
+        }
+        {
+            let mut key = self.pkce_client_unique_key.lock().unwrap();
+            *key = None;
+        }
 
         Ok(resp)
     }
