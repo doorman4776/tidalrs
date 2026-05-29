@@ -838,6 +838,7 @@ impl TidalClient {
         }
 
         req = req.header(reqwest::header::USER_AGENT, "Mozilla/5.0 (Linux; Android 12; wv) AppleWebKit/537.36 (KHTML, like Gecko) Version/4.0 Chrome/91.0.4472.114 Safari/537.36");
+        req = req.header("x-tidal-client-version", "2025.7.16");
 
         if let Some(params) = params.as_ref() {
             match method {
