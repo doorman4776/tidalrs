@@ -151,7 +151,8 @@ impl TidalClient {
         let params = serde_json::json!({
             "audioquality": audio_quality,
             "urlusagemode": "STREAM",
-            "assetpresentation": "FULL"
+            "assetpresentation": "FULL",
+            "countryCode": self.get_country_code(),
         });
 
         let resp: TrackStream = self
@@ -213,7 +214,7 @@ impl TidalClient {
     /// ```no_run
     /// let recommendations = client.track_recommendations(123456789, Some(0), Some(20)).await?;
     /// for track in recommendations.items {
-    ///     println!("Suggested: {} by {}", 
+    ///     println!("Suggested: {} by {}",
     ///         track.title,
     ///         track.artists[0].name
     ///     );
